@@ -1,3 +1,4 @@
+import equal from "fast-deep-equal/es6";
 import {
   buildConnectionOffer,
   RELAY_ROUTE_ID_PATTERN,
@@ -75,6 +76,11 @@ export interface RoutedHostConnection {
   id: string;
   type: "routed";
   originServerId: string;
+}
+
+/** A host has at most one connection through each origin. */
+export function routedConnectionId(originServerId: string): string {
+  return `via:${originServerId}`;
 }
 
 export type HostConnection =
@@ -242,6 +248,27 @@ function shareRelaySecurityPin(
     pinnedKeys.has(connection.daemonPublicKeyB64)
       ? { ...connection, minimumSecurityMode: "protected" as const }
       : connection,
+  );
+}
+
+/** `host`, saved by another tab, with the pins `current` has learned here. */
+export function keepRelaySecurityPins(host: HostProfile, current: HostProfile): HostProfile {
+  return { ...host, connections: shareRelaySecurityPin(host.connections, current.connections) };
+}
+
+/** Whether `next` reaches another daemon by relay than `current` did. */
+export function isRelayIdentityReplaced(current: HostProfile, next: HostProfile): boolean {
+  const before = relayKeysOf(current);
+  const after = relayKeysOf(next);
+  // A profile can hold relay connections with different keys, so keys are compared as sets.
+  return before.size > 0 && after.size > 0 && !equal(before, after);
+}
+
+function relayKeysOf(host: HostProfile): Set<string> {
+  return new Set(
+    host.connections.flatMap((connection) =>
+      connection.type === "relay" ? [connection.daemonPublicKeyB64] : [],
+    ),
   );
 }
 
@@ -455,6 +482,24 @@ export function upsertHostConnectionInProfiles(input: {
   const next = existing.filter((_daemon, index) => !matchingIndexSet.has(index));
   next.splice(firstIndex, 0, nextProfile);
   return { profiles: next, identityReplaced };
+}
+
+/** `host` without that connection, or null when it had no other. */
+export function withoutHostConnection(
+  host: HostProfile,
+  connectionId: string,
+  now: string,
+): HostProfile | null {
+  const connections = host.connections.filter((connection) => connection.id !== connectionId);
+  const [first] = connections;
+  if (!first) return null;
+  return {
+    ...host,
+    connections,
+    preferredConnectionId:
+      host.preferredConnectionId === connectionId ? first.id : host.preferredConnectionId,
+    updatedAt: now,
+  };
 }
 
 export function connectionFromListen(listen: string): HostConnection | null {
@@ -763,9 +808,12 @@ export interface UnreadableHostEntries {
   connectionsByServerId: Map<string, unknown[]>;
 }
 
-export function readHostRegistry(stored: unknown[]): {
+export interface RegisteredHosts {
   hosts: HostProfile[];
   unreadable: UnreadableHostEntries;
+}
+
+export function readHostRegistry(stored: unknown[]): RegisteredHosts & {
   // COMPAT(connectionPassword): added in v0.9.1, remove after 2027-03-24 with stored-password migration.
   movedConnectionPassword: boolean;
 } {
@@ -815,6 +863,66 @@ export function forgetUnreadableHost(
     hosts: unreadable.hosts.filter((entry) => readStoredServerId(entry) !== serverId),
     connectionsByServerId,
   };
+}
+
+/**
+ * Keeps a host this build can no longer reach for the build that can read its other connections, or
+ * returns null when it has none.
+ */
+export function setAsideUnreadableHost(
+  unreadable: UnreadableHostEntries,
+  host: HostProfile,
+): UnreadableHostEntries | null {
+  if (unreadable.hosts.some((entry) => readStoredServerId(entry) === host.serverId))
+    return unreadable;
+  const connections = unreadable.connectionsByServerId.get(host.serverId);
+  if (!connections?.length) return null;
+  const { hosts, connectionsByServerId } = forgetUnreadableHost(unreadable, host.serverId);
+  return {
+    hosts: [...hosts, { ...host, connections, preferredConnectionId: null }],
+    connectionsByServerId,
+  };
+}
+
+/**
+ * Brings back the profile another build saved for a host this build couldn't reach, now that it has
+ * `connection` to it. Returns the same hosts when no such profile is saved. A relay connection with
+ * another key than the saved one replaces the host's identity, as in `upsertHostConnectionInProfiles`.
+ */
+export function recoverUnreadableHost(
+  registered: RegisteredHosts,
+  serverId: string,
+  connection: HostConnection,
+): RegisteredHosts & { identityReplaced: boolean } {
+  const { hosts, unreadable } = registered;
+  const unchanged = { ...registered, identityReplaced: false };
+  if (hosts.some((host) => host.serverId === serverId)) return unchanged;
+  const entry = unreadable.hosts.find((stored) => readStoredServerId(stored) === serverId);
+  const { connections } = (entry ?? {}) as { connections?: unknown };
+  if (!Array.isArray(connections)) return unchanged;
+  const kept = connections.filter((stored) => !isStoredRelayReplaced(stored, connection));
+  const identityReplaced = kept.length < connections.length;
+  const read = readStoredHost({
+    ...(entry as object),
+    ...(identityReplaced ? { password: undefined } : {}),
+    connections: [...kept, connection],
+  });
+  if (!read) return unchanged;
+  const rest = forgetUnreadableHost(unreadable, serverId);
+  rest.connectionsByServerId.set(serverId, read.unreadableConnections);
+  // As given, because reading a stored connection can change its address.
+  const profile = {
+    ...read.profile,
+    connections: [connection],
+    preferredConnectionId: connection.id,
+  };
+  return { hosts: [...hosts, profile], unreadable: rest, identityReplaced };
+}
+
+function isStoredRelayReplaced(stored: unknown, connection: HostConnection): boolean {
+  if (connection.type !== "relay" || typeof stored !== "object" || stored === null) return false;
+  const { type, daemonPublicKeyB64 } = stored as Record<string, unknown>;
+  return type === "relay" && daemonPublicKeyB64 !== connection.daemonPublicKeyB64;
 }
 
 function readStoredServerId(entry: unknown): string | null {

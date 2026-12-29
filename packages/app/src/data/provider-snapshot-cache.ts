@@ -91,6 +91,8 @@ export interface ProviderSnapshotCache {
     fetchedAt?: Record<string, string>;
     signal?: AbortSignal;
   }): Promise<void>;
+  /** Drops everything held for a server. */
+  removeHost(serverId: string): Promise<void>;
 }
 
 class ProviderSnapshotCacheMissError extends Error {
@@ -488,6 +490,20 @@ export function createProviderSnapshotCache(
             },
           },
         );
+      }, undefined);
+    },
+    removeHost(serverId) {
+      return safely(async () => {
+        for (const key of bodies.keys()) {
+          if (decodeCacheKey(key)[0] === serverId) bodies.delete(key);
+        }
+        // Another window may have stored records this index does not list.
+        await reconcileCache();
+        const entries = await ensureCacheIndex();
+        const removed = entries.filter((entry) => decodeCacheKey(entry.key)[0] === serverId);
+        if (removed.length === 0) return;
+        await storage.multiRemove(removed.map((entry) => entry.key));
+        await commitIndex(entries.filter((entry) => !removed.includes(entry)));
       }, undefined);
     },
   };

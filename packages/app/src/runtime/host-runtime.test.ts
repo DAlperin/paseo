@@ -18,10 +18,12 @@ import {
   type DaemonHelloRejection,
 } from "@getpaseo/client/internal/daemon-client";
 import type { HostDirectory } from "@getpaseo/protocol/hosts";
+import { validateWSOutboundMessage } from "@getpaseo/protocol/validation/ws-outbound";
 import { encodeConnectionOffer, type ConnectionOffer } from "@getpaseo/protocol/connection-offer";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
 import {
+  readHostRegistry,
   relayConnectionFromOffer,
   type HostConnection,
   type HostProfile,
@@ -42,7 +44,7 @@ import {
   type HostRuntimeStorage,
 } from "./host-runtime";
 import type { DaemonProbeResult } from "@/utils/test-daemon-connection";
-import { createAppDeviceKeyStore } from "@/devices/device-key-store";
+import { createAppDeviceKeyStore, type AppDeviceKeyStore } from "@/devices/device-key-store";
 import { inMemoryDeviceKeyStorage } from "@/test-utils/device-key-storage";
 import { createManualAfterPaintScheduler } from "@/test/after-paint";
 import { answerTimelineRead, createTestTimelineProjection } from "@/test/timeline-page";
@@ -164,8 +166,22 @@ class FakeDaemonClient {
     hosts: [],
   });
 
+  private hostUpdateListeners = new Set<(message: SessionOutboundMessage) => void>();
+
   observeHosts() {
-    return subscriptionFixture(this.hostDirectory, () => () => {});
+    return subscriptionFixture(this.hostDirectory, (receive) => {
+      this.hostUpdateListeners.add(receive);
+      return () => this.hostUpdateListeners.delete(receive);
+    });
+  }
+
+  hostsChanged(directory: HostDirectory): void {
+    for (const listener of this.hostUpdateListeners)
+      listener({ type: "hosts.changed", payload: { subscriptionId: "hosts", directory } });
+  }
+
+  get observesAgents(): boolean {
+    return this.agentUpdateListeners.size > 0;
   }
 
   public ownedSubscriptions = true;
@@ -3572,6 +3588,1091 @@ async function readRegistry(storage: HostRuntimeStorage): Promise<unknown> {
   return raw === null ? null : JSON.parse(raw);
 }
 
+describe("HostRuntimeStore when an origin stops listing a host", () => {
+  const viaA: HostConnection = { id: "via:srv_a", type: "routed", originServerId: "srv_a" };
+  const directRouteToB: HostConnection = {
+    id: "direct:b:6767",
+    type: "directTcp",
+    endpoint: "b:6767",
+    useTls: false,
+  };
+
+  function registration(
+    serverId: string | null,
+    overrides: Partial<HostDirectory["hosts"][number]> = {},
+  ): HostDirectory["hosts"][number] {
+    return {
+      registrationId: `reg_${serverId}`,
+      serverId,
+      label: serverId,
+      source: { id: "user", key: `${serverId}` },
+      metadata: {},
+      enabled: true,
+      status: "online",
+      targetDescription: "b:6767",
+      lastOnlineAt: "2026-01-01T00:00:00.000Z",
+      nextRetryAt: null,
+      error: null,
+      ...overrides,
+    };
+  }
+
+  function directoryOfA(...hosts: HostDirectory["hosts"]): HostDirectory {
+    return { self: { serverId: "srv_a", label: "A" }, hosts };
+  }
+
+  /** An app connected to A and to B, with A's first directory still listing B. */
+  async function appWithRoutedHost(
+    input: {
+      connections?: unknown[];
+      directory?: Promise<HostDirectory>;
+      otherHosts?: HostProfile[];
+      otherClients?: Record<string, FakeDaemonClient>;
+      unreachable?: HostConnection;
+      store?: Partial<ConstructorParameters<typeof HostRuntimeStore>[0]>;
+    } = {},
+  ) {
+    const origin = makeConnectedProbeClient(5);
+    origin.connectedHosts = true;
+    origin.hostDirectory = input.directory ?? Promise.resolve(directoryOfA(registration("srv_b")));
+    const target = makeConnectedProbeClient(5);
+    const [firstConnectionOfB] = (input.connections ?? [viaA]) as HostConnection[];
+    const firstConnectionIdOfB = firstConnectionOfB?.id;
+    const storage = createMemoryHostRuntimeStorage({
+      "@paseo:e2e": "1",
+      [REGISTRY_KEY]: JSON.stringify([
+        makeHost({
+          serverId: "srv_a",
+          connections: [{ id: "direct:a:6767", type: "directTcp", endpoint: "a:6767" }],
+        }),
+        { ...makeHost({ serverId: "srv_b" }), connections: input.connections ?? [viaA] },
+        ...(input.otherHosts ?? []),
+      ]),
+    });
+    const store = new HostRuntimeStore({
+      storage,
+      revokePushNotifications: async () => undefined,
+      deps: {
+        getClientId: async () => "cid_unlisted_host",
+        createClient: ({ connection }) => {
+          const client = new FakeDaemonClient();
+          if (connection.id === input.unreachable?.id)
+            client.connect = () => Promise.reject(new Error("Unreachable"));
+          return client as unknown as DaemonClient;
+        },
+        connectToDaemon: async ({ host, connection }) => {
+          if (connection.id === input.unreachable?.id) throw new Error("Unreachable");
+          // Any other route has a client of its own, so closing one leaves the first open.
+          const clients = new Map([
+            ["srv_a direct:a:6767", origin],
+            [`srv_b ${firstConnectionIdOfB}`, target],
+          ]);
+          return {
+            client: (clients.get(`${host.serverId} ${connection.id}`) ??
+              input.otherClients?.[host.serverId] ??
+              makeConnectedProbeClient(5)) as unknown as DaemonClient,
+            serverId: host.serverId,
+            hostname: host.label,
+          };
+        },
+      },
+      ...input.store,
+    });
+    onTestFinished(() => {
+      store.syncHosts([]);
+      store.dispose();
+    });
+    await store.boot();
+    await Promise.all([waitForHostOnline(store, "srv_a"), waitForHostOnline(store, "srv_b")]);
+    // Lets the app apply A's first directory.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const connectionsOfB = () =>
+      store.getHosts().find((host) => host.serverId === "srv_b")?.connections;
+    return { store, storage, origin, target, connectionsOfB };
+  }
+
+  const REGISTRATIONS_KEY = "@paseo:routed-host-registrations";
+
+  async function saveFromOtherTab(
+    storage: HostRuntimeStorage,
+    change: (hosts: HostProfile[]) => unknown[],
+  ): Promise<void> {
+    const saved = JSON.parse((await storage.getItem(REGISTRY_KEY)) ?? "[]") as HostProfile[];
+    await storage.setItem(REGISTRY_KEY, JSON.stringify(change(saved)));
+  }
+
+  function withConnectionsOfB(hosts: HostProfile[], connections: HostConnection[]): HostProfile[] {
+    return hosts.map((host) => (host.serverId === "srv_b" ? { ...host, connections } : host));
+  }
+
+  function renamed(hosts: HostProfile[]): HostProfile[] {
+    return hosts.map((host) => Object.assign({}, host, { label: `${host.serverId} renamed` }));
+  }
+
+  /** Sends a directory and waits until the app has done everything it asks for. */
+  async function sendDirectory(origin: FakeDaemonClient, directory: HostDirectory): Promise<void> {
+    origin.hostsChanged(directory);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  const viaC: HostConnection = { id: "via:srv_c", type: "routed", originServerId: "srv_c" };
+  const relayB: HostConnection = {
+    id: "relay:relay.paseo.sh:443",
+    type: "relay",
+    relayEndpoint: "relay.paseo.sh:443",
+    daemonPublicKeyB64: "pk_b",
+  };
+  it.each([
+    { name: "direct", other: directRouteToB },
+    { name: "relay", other: relayB },
+    { name: "another daemon", other: viaC },
+  ])("keeps a host also reached by $name and drops only its route", async ({ other }) => {
+    const { store, storage, origin, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, other],
+    });
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toEqual([other]);
+    expect(store.getHosts().find((host) => host.serverId === "srv_b")?.preferredConnectionId).toBe(
+      other.id,
+    );
+    await vi.waitFor(async () =>
+      expect(await readRegistry(storage)).toMatchObject([
+        { serverId: "srv_a" },
+        { serverId: "srv_b", connections: [{ id: other.id }] },
+      ]),
+    );
+  });
+
+  it.each([
+    { name: "this tab", first: 0 },
+    { name: "the other tab", first: 1 },
+  ])("keeps what another tab saved when $name hears of a removal first", async ({ first }) => {
+    const deviceKeys = createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage });
+    const key = deviceKeys.perDaemon.createKeypair();
+    await deviceKeys.perDaemon.saveKeypair("srv_b", key);
+    const tab = await appWithRoutedHost({ store: { deviceKeys } });
+    const { storage } = tab;
+    const otherTab = await appWithRoutedHost({ store: { deviceKeys, storage } });
+    await otherTab.store.upsertDirectConnection({
+      serverId: "srv_b",
+      endpoint: "b:6767",
+      useTls: false,
+      password: "secret",
+    });
+    await otherTab.store.upsertDirectConnection({ serverId: "srv_d", endpoint: "d:6767" });
+    expect(tab.connectionsOfB()).toEqual([viaA]);
+
+    const tabs = first === 0 ? [tab, otherTab] : [otherTab, tab];
+    // Saves the added host C as well as removing B.
+    for (const { origin } of tabs) await sendDirectory(origin, directoryOfA(registration("srv_c")));
+
+    const saved = [
+      { serverId: "srv_a" },
+      { serverId: "srv_b", password: "secret", connections: [directRouteToB] },
+      { serverId: "srv_c", connections: [viaA] },
+      { serverId: "srv_d", connections: [{ id: "direct:d:6767" }] },
+    ];
+    const byServerId = (hosts: unknown) =>
+      (hosts as HostProfile[]).toSorted((a, b) => a.serverId.localeCompare(b.serverId));
+    expect(byServerId(tab.store.getHosts())).toMatchObject(saved);
+    expect(byServerId(await readRegistry(storage))).toMatchObject(saved);
+    expect(await deviceKeys.peekPublicKeyB64("srv_b")).toBe(key.publicKeyB64);
+  });
+
+  it("keeps a host whose only other connection was saved by a newer build in another tab", async () => {
+    const trustResets: string[] = [];
+    const { storage, origin, connectionsOfB } = await appWithRoutedHost({
+      store: { onHostTrustReset: (serverId) => trustResets.push(serverId) },
+    });
+    const saved = { ...makeHost({ serverId: "srv_b" }), connections: [futureConnection] };
+    await saveFromOtherTab(storage, (hosts) => [hosts[0], saved]);
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toBeUndefined();
+    expect(await readRegistry(storage)).toMatchObject([{ serverId: "srv_a" }, saved]);
+    expect(trustResets).toEqual([]);
+  });
+
+  it("keeps a route another tab saved until its origin shows the host removed", async () => {
+    const { storage, origin, originC, directoryOfC, connectionsOfB } = await appWithTwoOrigins();
+    await sendDirectory(originC, directoryOfC());
+    // C lists a host this build could not read.
+    await sendDirectory(originC, { ...directoryOfC(), hostCount: 1 });
+    await saveFromOtherTab(storage, (hosts) => withConnectionsOfB(hosts, [viaA, viaC]));
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toEqual([viaC]);
+  });
+
+  it("does not bring back a connection another tab removed", async () => {
+    const { storage, origin, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, directRouteToB],
+    });
+    await saveFromOtherTab(storage, (hosts) => withConnectionsOfB(hosts, [viaA]));
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toBeUndefined();
+    expect(await readRegistry(storage)).toMatchObject([{ serverId: "srv_a" }]);
+  });
+
+  it("removes a host only another tab had saved", async () => {
+    const deviceKeys = createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage });
+    const deletedReplicas: string[] = [];
+    const replicaRowStore = {
+      ...createMemoryReplicaRowStore(),
+      deleteHost: async (serverId: string) => void deletedReplicas.push(serverId),
+    };
+    const { storage, origin } = await appWithRoutedHost({ store: { deviceKeys, replicaRowStore } });
+    const saved = await storage.getItem(REGISTRY_KEY);
+    await sendDirectory(origin, directoryOfA());
+    deletedReplicas.length = 0;
+    await deviceKeys.perDaemon.saveKeypair("srv_b", deviceKeys.perDaemon.createKeypair());
+    await storage.setItem(REGISTRY_KEY, saved ?? "");
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(await readRegistry(storage)).toMatchObject([{ serverId: "srv_a" }]);
+    expect(deletedReplicas).toEqual(["srv_b"]);
+    expect(await deviceKeys.peekPublicKeyB64("srv_b")).toBeNull();
+  });
+
+  it("keeps the registrations another tab recorded for other origins", async () => {
+    const { storage, origin } = await appWithRoutedHost();
+    await storage.setItem(REGISTRATIONS_KEY, JSON.stringify({ srv_c: { srv_d: "reg_d" } }));
+
+    await sendDirectory(origin, directoryOfA(registration("srv_b")));
+
+    expect(JSON.parse((await storage.getItem(REGISTRATIONS_KEY)) ?? "{}")).toEqual({
+      srv_a: { srv_b: "reg_srv_b" },
+      srv_c: { srv_d: "reg_d" },
+    });
+  });
+
+  it("does not add a second connection to an origin added by its loopback address", async () => {
+    const { store, storage, origin } = await appWithRoutedHost();
+    await store.upsertDirectConnection({ serverId: "srv_a", endpoint: "127.0.0.1:6767" });
+    const connectionsOfA = () =>
+      store.getHosts().find((host) => host.serverId === "srv_a")?.connections;
+    const before = connectionsOfA();
+    expect(before).toMatchObject([{ id: "direct:a:6767" }, { endpoint: "127.0.0.1:6767" }]);
+
+    await sendDirectory(origin, directoryOfA(registration("srv_b"), registration("srv_c")));
+    expect(connectionsOfA()).toEqual(before);
+
+    await saveFromOtherTab(storage, (hosts) => {
+      const [a, b, c] = readHostRegistry(hosts).hosts;
+      return [a, b, ...renamed([c])];
+    });
+    await sendDirectory(origin, directoryOfA(registration("srv_b"), registration("srv_c")));
+
+    expect(store.getHosts().map((host) => host.label)).toContain("srv_c renamed");
+    expect(connectionsOfA()).toEqual(before);
+  });
+
+  it("takes over what another tab saves, except the loss of a relay security pin", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const pinned = { ...relayB, minimumSecurityMode: "protected" as const };
+    const trustResets: string[] = [];
+    const { store, storage, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, pinned],
+      otherHosts: [makeHost({ serverId: "srv_c" })],
+      store: { onHostTrustReset: (serverId) => trustResets.push(serverId) },
+    });
+    const saveAndNotify = async (change: (hosts: HostProfile[]) => unknown[]) => {
+      await saveFromOtherTab(storage, change);
+      browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+
+    // Without the host C.
+    await saveAndNotify((hosts) => renamed(withConnectionsOfB(hosts.slice(0, 2), [relayB])));
+
+    expect(store.getHosts().map((host) => host.label)).toEqual(["srv_a renamed", "srv_b renamed"]);
+    expect(connectionsOfB()).toEqual([pinned]);
+    expect(trustResets).toEqual(["srv_c"]);
+
+    await saveAndNotify((hosts) =>
+      withConnectionsOfB(hosts, [{ ...relayB, daemonPublicKeyB64: "pk_replaced" }]),
+    );
+
+    expect(connectionsOfB()).toMatchObject([{ daemonPublicKeyB64: "pk_replaced" }]);
+    expect(trustResets).toEqual(["srv_c", "srv_b"]);
+  });
+
+  it("keeps the trust of a host saved with two relay keys when another tab renames it", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const trustResets: string[] = [];
+    const secondRelay = {
+      ...relayB,
+      id: "relay:second.example:443",
+      relayEndpoint: "second.example:443",
+      daemonPublicKeyB64: "pk_second",
+    };
+    const { store, storage, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, relayB, secondRelay],
+      store: { onHostTrustReset: (serverId) => trustResets.push(serverId) },
+    });
+
+    await saveFromOtherTab(storage, renamed);
+    browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+    await vi.waitFor(() =>
+      expect(store.getHosts()).toMatchObject([
+        { label: "srv_a renamed" },
+        { label: "srv_b renamed" },
+      ]),
+    );
+
+    expect(connectionsOfB()).toHaveLength(3);
+    expect(trustResets).toEqual([]);
+  });
+
+  it("connects no host another tab saves before the app starts loading", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const { storage } = await appWithRoutedHost();
+    const store = new HostRuntimeStore({
+      storage,
+      deps: {
+        createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
+        connectToDaemon: () => new Promise(() => {}),
+        getClientId: async () => "cid_not_started",
+      },
+    });
+    onTestFinished(() => store.dispose());
+
+    await saveFromOtherTab(storage, renamed);
+    browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(store.getHosts()).toEqual([]);
+  });
+
+  it("loads the directory of a routed host another tab removed and added again", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const { storage, target, connectionsOfB } = await appWithRoutedHost();
+    await vi.waitFor(() => expect(target.observesAgents).toBe(true));
+    const saved = (await storage.getItem(REGISTRY_KEY)) ?? "";
+    const notify = async () => {
+      browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await saveFromOtherTab(storage, (hosts) => hosts.slice(0, 1));
+    await notify();
+    expect(connectionsOfB()).toBeUndefined();
+    expect(target.observesAgents).toBe(false);
+
+    await target.connect();
+    await storage.setItem(REGISTRY_KEY, saved);
+    await notify();
+
+    expect(connectionsOfB()).toEqual([viaA]);
+    await vi.waitFor(() => expect(target.observesAgents).toBe(true));
+  });
+
+  it("keeps a change made here that is still being saved when a directory arrives", async () => {
+    const { store, storage, origin } = await appWithRoutedHost();
+    const { getItem, setItem } = storage;
+    const saving = createDeferred<void>();
+    const saved = createDeferred<void>();
+    storage.setItem = async (name, value) => {
+      if (name === REGISTRY_KEY) await saving.promise;
+      await setItem(name, value);
+      if (name === REGISTRY_KEY) saved.resolve();
+    };
+    storage.getItem = async (name) => {
+      if (name === REGISTRATIONS_KEY) await saved.promise;
+      return getItem(name);
+    };
+
+    const added = store.upsertDirectConnection({ serverId: "srv_d", endpoint: "d:6767" });
+    await sendDirectory(origin, directoryOfA(registration("srv_b"), registration("srv_c")));
+    saving.resolve();
+    await added;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const serverIds = ["srv_a", "srv_b", "srv_d", "srv_c"];
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(serverIds);
+    expect(await readRegistry(storage)).toMatchObject(serverIds.map((serverId) => ({ serverId })));
+  });
+
+  it("leaves nothing saved for a removed host whose saved connection was damaged", async () => {
+    const damaged = { ...directRouteToB, endpoint: "" };
+    const { storage, origin, connectionsOfB } = await appWithRoutedHost({ connections: [damaged] });
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(await readRegistry(storage)).toMatchObject([{ serverId: "srv_a" }]);
+  });
+
+  it("keeps a host listed again before its removal began", async () => {
+    const { store, storage, origin, connectionsOfB } = await appWithRoutedHost();
+    const removed: unknown[] = [];
+    store.subscribeHostList(() => removed.push(connectionsOfB() === undefined));
+    const read = storage.getItem;
+    const reading = createDeferred<void>();
+    storage.getItem = async (name) => {
+      await reading.promise;
+      return read(name);
+    };
+
+    origin.hostsChanged(directoryOfA());
+    origin.hostsChanged(directoryOfA(registration("srv_b")));
+    reading.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(connectionsOfB()).toEqual([viaA]);
+    expect(removed).not.toContain(true);
+  });
+
+  /** As `appWithRoutedHost`, with B also reached through C. */
+  async function appWithTwoOrigins() {
+    const directoryOfC = (...hosts: HostDirectory["hosts"]): HostDirectory => ({
+      self: { serverId: "srv_c", label: "C" },
+      hosts,
+    });
+    const originC = makeConnectedProbeClient(5);
+    originC.connectedHosts = true;
+    originC.hostDirectory = Promise.resolve(directoryOfC(registration("srv_b")));
+    const app = await appWithRoutedHost({
+      connections: [viaA, viaC],
+      otherHosts: [
+        makeHost({
+          serverId: "srv_c",
+          connections: [{ id: "direct:c:6767", type: "directTcp", endpoint: "c:6767" }],
+        }),
+      ],
+      otherClients: { srv_c: originC },
+    });
+    await waitForHostOnline(app.store, "srv_c");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { ...app, originC, directoryOfC };
+  }
+
+  it("removes a host that two daemons stop listing at once", async () => {
+    const { storage, origin, originC, directoryOfC, connectionsOfB } = await appWithTwoOrigins();
+
+    originC.hostsChanged(directoryOfC());
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toBeUndefined();
+    expect(await readRegistry(storage)).toMatchObject([
+      { serverId: "srv_a" },
+      { serverId: "srv_c" },
+    ]);
+  });
+
+  it("keeps a route another tab saved before the update of its origin arrives here", async () => {
+    const { storage, origin, originC, directoryOfC, connectionsOfB } = await appWithTwoOrigins();
+    await sendDirectory(originC, directoryOfC());
+    expect(connectionsOfB()).toEqual([viaA]);
+    await saveFromOtherTab(storage, (hosts) => withConnectionsOfB(hosts, [viaA, viaC]));
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toEqual([viaC]);
+  });
+
+  it("does not bring back a connection removed here while the saved hosts were read", async () => {
+    const { store, storage, origin, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, directRouteToB],
+    });
+    const read = storage.getItem;
+    const started = createDeferred<void>();
+    const reading = createDeferred<void>();
+    storage.getItem = async (name) => {
+      const value = await read(name);
+      started.resolve();
+      await reading.promise;
+      return value;
+    };
+
+    origin.hostsChanged(directoryOfA(registration("srv_b"), registration("srv_c")));
+    await started.promise;
+    await store.removeConnection("srv_b", directRouteToB.id);
+    reading.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(connectionsOfB()).toEqual([viaA]);
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(["srv_a", "srv_b", "srv_c"]);
+  });
+
+  it("removes a host when its directory is sent again before the removal is applied", async () => {
+    const { origin, connectionsOfB } = await appWithRoutedHost();
+    // Seen online, so it could be any host this app has no registration recorded for.
+    const other = registration(null, { registrationId: "reg_other" });
+
+    origin.hostsChanged(directoryOfA(other));
+    await sendDirectory(origin, directoryOfA({ ...other, status: "connecting" }));
+
+    expect(connectionsOfB()).toBeUndefined();
+  });
+
+  it("keeps every host when the saved hosts cannot be read", async () => {
+    const { storage, origin, connectionsOfB } = await appWithRoutedHost();
+    const read = storage.getItem;
+    storage.getItem = async () => {
+      throw new Error("Storage is unavailable");
+    };
+
+    await sendDirectory(origin, directoryOfA());
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    storage.getItem = read;
+    await sendDirectory(origin, directoryOfA());
+    expect(connectionsOfB()).toBeUndefined();
+  });
+
+  it("stops keeping the directory of a host it no longer reaches through a daemon", async () => {
+    const { origin, target } = await appWithRoutedHost({ connections: [directRouteToB] });
+    await vi.waitFor(() => expect(target.observesAgents).toBe(true));
+
+    await sendDirectory(origin, directoryOfA());
+
+    await vi.waitFor(() => expect(target.observesAgents).toBe(false));
+  });
+
+  it("does not bring back the session of a removed host whose agents were still loading", async () => {
+    const loading = createDeferred<never>();
+    const clientOfC = makeConnectedProbeClient(5);
+    clientOfC.fetchAgentsResponses.push(loading.promise);
+    const { store, origin } = await appWithRoutedHost({
+      directory: Promise.resolve(directoryOfA(registration("srv_b"), registration("srv_c"))),
+      otherHosts: [makeHost({ serverId: "srv_c", connections: [viaA] })],
+      otherClients: { srv_c: clientOfC },
+    });
+    await waitForHostOnline(store, "srv_c");
+    await vi.waitFor(() => expect(clientOfC.fetchAgentsCalls).toHaveLength(1));
+    clientOfC.close = () => new Promise<void>(() => {});
+
+    await sendDirectory(origin, directoryOfA(registration("srv_b")));
+    loading.reject(new Error("Subscription released"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(["srv_a", "srv_b"]);
+    expect(useSessionStore.getState().sessions["srv_c"]).toBeUndefined();
+  });
+
+  it("leaves a removed route when another change arrives while its client closes", async () => {
+    const { store, origin, target } = await appWithRoutedHost({
+      connections: [viaA, directRouteToB],
+      unreachable: directRouteToB,
+    });
+    expect(store.getSnapshot("srv_b")?.activeConnectionId).toBe(viaA.id);
+    const closing = createDeferred<void>();
+    target.close = () => closing.promise;
+
+    await sendDirectory(origin, directoryOfA());
+    await store.renameHost("srv_b", "Renamed");
+    closing.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(store.getSnapshot("srv_b")).toMatchObject({
+      connectionStatus: "offline",
+      activeConnectionId: null,
+      client: null,
+    });
+  });
+
+  it("keeps a change that could not be saved when a directory arrives", async () => {
+    const { store, storage, origin } = await appWithRoutedHost();
+    const save = storage.setItem;
+    storage.setItem = async () => {
+      storage.setItem = save;
+      throw new Error("Storage is full");
+    };
+    await store.upsertDirectConnection({ serverId: "srv_d", endpoint: "d:6767" });
+
+    await sendDirectory(origin, directoryOfA(registration("srv_b"), registration("srv_c")));
+
+    const serverIds = ["srv_a", "srv_b", "srv_d", "srv_c"];
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(serverIds);
+    expect(await readRegistry(storage)).toMatchObject(serverIds.map((serverId) => ({ serverId })));
+  });
+
+  /** Holds an app's start after it read the saved hosts and before it uses them. */
+  function slowStart() {
+    const read = createDeferred<void>();
+    const finish = createDeferred<void>();
+    const deviceKeys: AppDeviceKeyStore = {
+      ...createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage }),
+      migrateSharedKeypair: async (getSavedServerIds) => {
+        await getSavedServerIds();
+        read.resolve();
+        await finish.promise;
+      },
+    };
+    return { deviceKeys, read: read.promise, finish: finish.resolve };
+  }
+
+  it("keeps what another tab saves while the saved hosts load and need saving again", async () => {
+    const { storage } = await appWithRoutedHost();
+    await saveFromOtherTab(storage, ([a, b]) => [
+      a,
+      { ...b, connections: [{ ...directRouteToB, password: "secret" }] },
+    ]);
+    const { deviceKeys, read, finish } = slowStart();
+
+    const starting = appWithRoutedHost({
+      connections: [directRouteToB],
+      store: { storage, deviceKeys },
+    });
+    await read;
+    await saveFromOtherTab(storage, (hosts) => [...hosts, makeHost({ serverId: "srv_d" })]);
+    finish();
+    const { store } = await starting;
+
+    const serverIds = expect.arrayContaining(["srv_a", "srv_b", "srv_d"]);
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(serverIds);
+    const saved = (await readRegistry(storage)) as HostProfile[];
+    expect(saved.map((host) => host.serverId)).toEqual(serverIds);
+  });
+
+  it("removes a host its directly reached origin stops listing while another tab replaces the origin's relay key", async () => {
+    const relayC = { ...relayB, daemonPublicKeyB64: "pk_c" };
+    const directC: HostConnection = { id: "direct:c:6767", type: "directTcp", endpoint: "c:6767" };
+    const directoryOfC = { self: { serverId: "srv_c", label: "C" }, hosts: [] };
+    const originC = makeConnectedProbeClient(5);
+    originC.connectedHosts = true;
+    originC.hostDirectory = Promise.resolve({
+      ...directoryOfC,
+      hosts: [registration("srv_b")],
+    });
+    const { store, storage, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, viaC],
+      otherHosts: [makeHost({ serverId: "srv_c", connections: [directC, relayC] })],
+      otherClients: { srv_c: originC },
+      unreachable: relayC,
+    });
+    await waitForHostOnline(store, "srv_c");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store.getSnapshot("srv_c")?.activeConnectionId).toBe(directC.id);
+    const replacedC = { ...relayC, daemonPublicKeyB64: "pk_replaced" };
+    await saveFromOtherTab(storage, ([a, b, c]) => [
+      a,
+      b,
+      { ...c, connections: [directC, replacedC] },
+    ]);
+
+    await sendDirectory(originC, directoryOfC);
+
+    expect(connectionsOfB()).toEqual([viaA]);
+  });
+
+  it("leaves a daemon another tab replaced, without giving it the new password", async () => {
+    const relayC = { ...relayB, id: "relay:relay.paseo.sh:443", daemonPublicKeyB64: "pk_c" };
+    const originC = makeConnectedProbeClient(5);
+    originC.connectedHosts = true;
+    const directoryOfC = (...hosts: HostDirectory["hosts"]): HostDirectory => ({
+      self: { serverId: "srv_c", label: "C" },
+      hosts,
+    });
+    originC.hostDirectory = Promise.resolve(directoryOfC(registration("srv_b")));
+    const input: Parameters<typeof appWithRoutedHost>[0] = {
+      connections: [viaA, viaC],
+      otherHosts: [makeHost({ serverId: "srv_c", connections: [relayC], password: "old" })],
+      otherClients: { srv_c: originC },
+    };
+    const { store, storage, connectionsOfB } = await appWithRoutedHost(input);
+    await waitForHostOnline(store, "srv_c");
+    await sendDirectory(originC, directoryOfC(registration("srv_b")));
+    const replacedC = { ...relayC, daemonPublicKeyB64: "pk_replaced" };
+    await saveFromOtherTab(storage, ([a, b, c]) => [
+      a,
+      b,
+      { ...c, password: "new", connections: [replacedC] },
+    ]);
+    input.unreachable = relayC;
+
+    await sendDirectory(originC, directoryOfC());
+    await sendDirectory(originC, directoryOfC());
+
+    expect(connectionsOfB()).toEqual([viaA, viaC]);
+    expect(originC.passwordChanges).toEqual([]);
+    expect(originC.isConnected).toBe(false);
+  });
+
+  it("takes over what another tab saves while the saved hosts load", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const { storage } = await appWithRoutedHost();
+    const { deviceKeys, read, finish } = slowStart();
+
+    // Without a directory, only the event tells of the other tab.
+    const starting = appWithRoutedHost({
+      directory: new Promise(() => {}),
+      store: { storage, deviceKeys },
+    });
+    await read;
+    await saveFromOtherTab(storage, renamed);
+    browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    finish();
+    const { store } = await starting;
+
+    expect(store.getHosts().map((host) => host.label)).toEqual(["srv_a renamed", "srv_b renamed"]);
+  });
+
+  it("forgets everything kept for a removed host without asking it anything", async () => {
+    const deviceKeys = createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage });
+    const key = deviceKeys.perDaemon.createKeypair();
+    await deviceKeys.perDaemon.saveKeypair("srv_b", key);
+    const replicaRowStore = createMemoryReplicaRowStore();
+    const deletedReplicas: string[] = [];
+    const pushRevocations: Array<{ serverId: string; asked: boolean }> = [];
+    const trustResets: string[] = [];
+    const { store, storage, origin, target } = await appWithRoutedHost({
+      store: {
+        deviceKeys,
+        replicaRowStore: {
+          ...replicaRowStore,
+          deleteHost: async (serverId) => {
+            deletedReplicas.push(serverId);
+          },
+        },
+        revokePushNotifications: async ({ client, serverId }) => {
+          pushRevocations.push({ serverId, asked: client !== null });
+        },
+        onHostTrustReset: (serverId) => trustResets.push(serverId),
+      },
+    });
+    // Still connected as far as the app knows, but no longer answering.
+    target.currentCredentialId = "cred_b";
+    target.close = () => new Promise<void>(() => {});
+    expect(useSessionStore.getState().sessions["srv_b"]).not.toBeUndefined();
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(["srv_a"]);
+    expect(store.getSnapshot("srv_b")).toBeNull();
+    expect(useSessionStore.getState().sessions["srv_b"]).toBeUndefined();
+    await vi.waitFor(() => expect(pushRevocations).toEqual([{ serverId: "srv_b", asked: false }]));
+    await vi.waitFor(() => expect(deletedReplicas).toEqual(["srv_b"]));
+    expect(await readRegistry(storage)).toMatchObject([{ serverId: "srv_a" }]);
+    expect(await deviceKeys.peekPublicKeyB64("srv_b")).toBeNull();
+    expect(trustResets).toEqual(["srv_b"]);
+    expect(target.revokedCredentials).toEqual([]);
+  });
+
+  it.each([
+    {
+      name: "disabled",
+      listed: registration("srv_b", { enabled: false, status: "disabled" }),
+    },
+    { name: "offline", listed: registration("srv_b", { status: "offline" }) },
+    {
+      name: "failing",
+      listed: registration("srv_b", {
+        status: "error",
+        error: { code: "server_id_mismatch", message: "Identity changed" },
+      }),
+    },
+    {
+      name: "waiting for its replaced identity",
+      listed: registration("srv_b", { serverId: null, status: "connecting" }),
+    },
+  ])("keeps a host whose registration is $name", async ({ listed }) => {
+    const { origin, connectionsOfB } = await appWithRoutedHost();
+
+    await sendDirectory(origin, directoryOfA(listed));
+
+    expect(connectionsOfB()).toEqual([viaA]);
+  });
+
+  it("keeps a host the app could not read from the directory", async () => {
+    const { origin, connectionsOfB } = await appWithRoutedHost();
+    // Read as a newer daemon's message, whose status for B this build does not know.
+    const listed = { ...directoryOfA(registration("srv_b")), hostCount: 1 };
+    const read = validateWSOutboundMessage({
+      type: "session",
+      message: {
+        type: "hosts.changed",
+        payload: {
+          subscriptionId: "hosts",
+          directory: { ...listed, hosts: [{ ...listed.hosts[0], status: "hibernating" }] },
+        },
+      },
+    });
+    if (!read.success || read.data.type !== "session")
+      throw new Error("Expected a session message");
+    const { message } = read.data;
+    if (message.type !== "hosts.changed") throw new Error("Expected hosts.changed");
+    expect(message.payload.directory.hosts).toEqual([]);
+
+    await sendDirectory(origin, message.payload.directory);
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    await sendDirectory(origin, { ...directoryOfA(), hostCount: 0 });
+    expect(connectionsOfB()).toBeUndefined();
+  });
+
+  it("ignores the directory of another daemon answering at the origin's address", async () => {
+    const { store, origin, connectionsOfB } = await appWithRoutedHost();
+
+    await sendDirectory(origin, {
+      self: { serverId: "srv_other", label: "Other" },
+      hosts: [registration("srv_c")],
+    });
+
+    expect(connectionsOfB()).toEqual([viaA]);
+    expect(store.getHosts().map((host) => host.serverId)).toEqual(["srv_a", "srv_b"]);
+  });
+
+  it("knows after a relaunch which host waits for its identity", async () => {
+    const first = await appWithRoutedHost({
+      directory: Promise.resolve(directoryOfA(registration("srv_b"), registration("srv_c"))),
+    });
+    await vi.waitFor(async () =>
+      expect(await readRegistry(first.storage)).toMatchObject([
+        { serverId: "srv_a" },
+        { serverId: "srv_b" },
+        { serverId: "srv_c" },
+      ]),
+    );
+    first.store.syncHosts([]);
+    const read = first.storage.getItem;
+    first.storage.getItem = async (key) => {
+      if (key === REGISTRATIONS_KEY) await new Promise((resolve) => setTimeout(resolve, 50));
+      return read(key);
+    };
+
+    const replaced = registration("srv_b", { serverId: null, lastOnlineAt: null });
+    const { store } = await appWithRoutedHost({
+      directory: Promise.resolve(directoryOfA(replaced)),
+      store: { storage: first.storage },
+    });
+
+    await vi.waitFor(() =>
+      expect(store.getHosts()).toMatchObject([{ serverId: "srv_a" }, { serverId: "srv_b" }]),
+    );
+  });
+
+  it("keeps the device key of a host connected to again while its removal is being saved", async () => {
+    const deviceKeys = createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage });
+    const key = deviceKeys.perDaemon.createKeypair();
+    await deviceKeys.perDaemon.saveKeypair("srv_b", key);
+    const { store, storage, origin, connectionsOfB } = await appWithRoutedHost({
+      store: { deviceKeys },
+    });
+    const save = storage.setItem;
+    const saving = createDeferred<void>();
+    let saves = saving.promise;
+    storage.setItem = (name, value) => {
+      if (name !== REGISTRY_KEY) return save(name, value);
+      saves = saves.then(() => save(name, value));
+      return saves;
+    };
+
+    await sendDirectory(origin, directoryOfA());
+    await store.upsertDirectConnection({
+      serverId: "srv_b",
+      endpoint: directRouteToB.endpoint,
+      useTls: false,
+    });
+    saving.resolve();
+    await saves;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(connectionsOfB()).toEqual([directRouteToB]);
+    expect(await readRegistry(storage)).toMatchObject([
+      { serverId: "srv_a" },
+      { serverId: "srv_b", connections: [directRouteToB] },
+    ]);
+    expect(await deviceKeys.peekPublicKeyB64("srv_b")).toBe(key.publicKeyB64);
+  });
+
+  it("drops a host while another registration waits for its identity", async () => {
+    const { origin, connectionsOfB } = await appWithRoutedHost();
+
+    await sendDirectory(origin, directoryOfA(registration(null, { status: "connecting" })));
+
+    expect(connectionsOfB()).toBeUndefined();
+  });
+
+  it("keeps every host while the origin has not sent its directory", async () => {
+    const directory = createDeferred<HostDirectory>();
+    const { store, origin, connectionsOfB } = await appWithRoutedHost({
+      directory: directory.promise,
+    });
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    origin.setConnectionState({ status: "disconnected", reason: "connection lost" });
+    await vi.waitFor(() => expect(store.getSnapshot("srv_a")?.connectionStatus).not.toBe("online"));
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    origin.setConnectionState({ status: "connected" });
+    await waitForHostOnline(store, "srv_a");
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    directory.resolve(directoryOfA());
+    await vi.waitFor(() => expect(connectionsOfB()).toBeUndefined());
+  });
+
+  it("keeps every host when the origin fails to send its directory, then asks on reconnect", async () => {
+    const failure = Promise.reject<HostDirectory>(new Error("Host operation failed"));
+    const { store, origin, connectionsOfB } = await appWithRoutedHost({ directory: failure });
+    await expect(failure).rejects.toThrow("Host operation failed");
+    expect(store.getSnapshot("srv_a")?.connectionStatus).toBe("online");
+    expect(connectionsOfB()).toEqual([viaA]);
+
+    origin.hostDirectory = Promise.resolve(directoryOfA());
+    origin.setConnectionState({ status: "disconnected", reason: "connection lost" });
+    origin.setConnectionState({ status: "connected" });
+
+    await vi.waitFor(() => expect(connectionsOfB()).toBeUndefined());
+  });
+
+  it("keeps a removed host removed when another host's color was being saved", async () => {
+    const { store, storage } = await appWithRoutedHost();
+    const save = storage.setItem;
+    const saving = createDeferred<void>();
+    storage.setItem = async (key, value) => {
+      storage.setItem = save;
+      await saving.promise;
+      await save(key, value);
+    };
+    const edit = store.setHostColor("srv_a", "teal");
+    await vi.waitFor(() => expect(storage.setItem).toBe(save));
+
+    const removal = store.removeHost("srv_b");
+    await vi.waitFor(() => expect(store.getSnapshot("srv_b")).toBeNull());
+    saving.resolve();
+    await Promise.all([edit, removal]);
+
+    expect(store.getHosts()).toMatchObject([{ serverId: "srv_a", appearance: { color: "teal" } }]);
+    expect(await readRegistry(storage)).toMatchObject([
+      { serverId: "srv_a", appearance: { color: "teal" } },
+    ]);
+  });
+
+  it("forgets the other removed hosts when one device key cannot be deleted", async () => {
+    const deviceKeys = createAppDeviceKeyStore({ storage: inMemoryDeviceKeyStorage().storage });
+    await deviceKeys.perDaemon.saveKeypair("srv_c", deviceKeys.perDaemon.createKeypair());
+    const forgottenPushTokens: string[] = [];
+    const { origin } = await appWithRoutedHost({
+      directory: Promise.resolve(directoryOfA(registration("srv_b"), registration("srv_c"))),
+      store: {
+        deviceKeys: {
+          ...deviceKeys,
+          deleteKeypair: async (serverId) => {
+            if (serverId === "srv_b") throw new Error("Keychain is locked");
+            await deviceKeys.deleteKeypair(serverId);
+          },
+        },
+        revokePushNotifications: async ({ serverId }) => {
+          forgottenPushTokens.push(serverId);
+        },
+      },
+    });
+
+    await sendDirectory(origin, directoryOfA());
+
+    await vi.waitFor(async () => expect(await deviceKeys.peekPublicKeyB64("srv_c")).toBeNull());
+    expect(forgottenPushTokens).toEqual(["srv_b", "srv_c"]);
+  });
+
+  it("keeps only the saved connection another build can read", async () => {
+    const { storage, origin, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, futureConnection],
+    });
+
+    await sendDirectory(origin, directoryOfA());
+
+    expect(connectionsOfB()).toBeUndefined();
+    await vi.waitFor(async () =>
+      expect(await readRegistry(storage)).toMatchObject([
+        { serverId: "srv_a" },
+        { serverId: "srv_b", connections: [futureConnection] },
+      ]),
+    );
+
+    await sendDirectory(origin, directoryOfA(registration("srv_b")));
+
+    expect(connectionsOfB()).toEqual([viaA]);
+    await vi.waitFor(async () =>
+      expect(await readRegistry(storage)).toMatchObject([
+        { serverId: "srv_a" },
+        { serverId: "srv_b", label: "test host", connections: [viaA, futureConnection] },
+      ]),
+    );
+  });
+
+  it("keeps no password for a host added again with another relay key", async () => {
+    const trustResets: string[] = [];
+    const futureRelayB = { ...relayB, futureField: true };
+    const { store, storage, origin } = await appWithRoutedHost({
+      connections: [viaA, futureRelayB, futureConnection],
+      store: { onHostTrustReset: (serverId) => trustResets.push(serverId) },
+    });
+    await store.renameHost("srv_b", "My B");
+    await store.setHostPassword("srv_b", "secret");
+    await sendDirectory(origin, directoryOfA());
+    expect(trustResets).toEqual([]);
+
+    const offer = makeOffer({
+      serverId: "srv_b",
+      daemonPublicKeyB64: "pk_replaced",
+      relay: { endpoint: relayB.relayEndpoint, useTls: false },
+    });
+    const pairing = store
+      .beginLinkPairing()
+      .submitExternal(`paseo://pair#offer=${encodeConnectionOffer(offer)}`);
+    await vi.waitFor(() => expect(store.getPendingHostConfirmation()).not.toBeNull());
+    store.answerHostConfirmation(store.getPendingHostConfirmation()!.id, true);
+    await pairing;
+
+    const added = store.getHosts().find((host) => host.serverId === "srv_b");
+    expect(added).toMatchObject({ label: "My B" });
+    expect(added?.password).toBeUndefined();
+    expect(trustResets).toEqual(["srv_b"]);
+    const [, saved] = (await readRegistry(storage)) as HostProfile[];
+    expect(saved?.password).toBeUndefined();
+    expect(saved?.connections).toMatchObject([
+      { daemonPublicKeyB64: "pk_replaced" },
+      futureConnection,
+    ]);
+  });
+
+  it("keeps what another build saved for a host when the host is added again here", async () => {
+    const { store, storage, origin, connectionsOfB } = await appWithRoutedHost({
+      connections: [viaA, futureConnection],
+    });
+    await store.renameHost("srv_b", "My B");
+    await store.setHostPassword("srv_b", "secret");
+    await sendDirectory(origin, directoryOfA());
+    expect(connectionsOfB()).toBeUndefined();
+
+    await store.upsertDirectConnection({ serverId: "srv_b", endpoint: "127.0.0.1:6767" });
+
+    const added = { id: "direct:127.0.0.1:6767", endpoint: "127.0.0.1:6767" };
+    expect(connectionsOfB()).toMatchObject([added]);
+    await vi.waitFor(async () =>
+      expect(await readRegistry(storage)).toMatchObject([
+        { serverId: "srv_a" },
+        {
+          serverId: "srv_b",
+          label: "My B",
+          password: "secret",
+          connections: [added, futureConnection],
+        },
+      ]),
+    );
+  });
+});
+
 describe("HostRuntimeStore", () => {
   function gatewayRecoveryFixture() {
     const parent = new FakeDaemonClient();
@@ -4246,7 +5347,7 @@ describe("HostRuntimeStore", () => {
     await store.upsertDirectConnection({ serverId: "srv_future", endpoint: directA.endpoint });
     await vi.waitFor(async () =>
       expect(await readRegistry(storage)).toMatchObject([
-        { serverId: "srv_future", connections: [{ id: directA.id }] },
+        { serverId: "srv_future", connections: [{ id: directA.id }, futureConnection] },
       ]),
     );
 
@@ -7528,6 +8629,46 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
     });
     expect(store.getHosts()).toEqual([]);
     expect(await readRegistry(storage)).toEqual([]);
+  });
+
+  it("submitHostPassword saves nothing when another tab replaces the daemon while it signs in", async () => {
+    const browserWindow = new EventTarget();
+    vi.stubGlobal("window", browserWindow);
+    onTestFinished(() => void vi.unstubAllGlobals());
+    const dialed = createDeferred<void>();
+    const admitted = createDeferred<void>();
+    const signingIn = new FakeDaemonClient();
+    signingIn.connect = async () => {
+      dialed.resolve();
+      await admitted.promise;
+      // As the real client: one that was closed no longer connects.
+      if (signingIn.getConnectionState().status !== "disconnected")
+        signingIn.setConnectionState({ status: "connected" });
+    };
+    const { store, storage, serverId } = await bootHostWantingPasswordOnBothConnections(
+      () => signingIn,
+    );
+
+    const submitted = store.submitHostPassword(serverId, "old-daemon-password");
+    await dialed.promise;
+    const [host] = (await readRegistry(storage)) as HostProfile[];
+    const connections = host.connections.map((connection) =>
+      connection.type === "relay"
+        ? { ...connection, daemonPublicKeyB64: "pk_replaced" }
+        : connection,
+    );
+    const saved = [{ ...host, password: "new-daemon-password", connections }];
+    await storage.setItem(REGISTRY_KEY, JSON.stringify(saved));
+    browserWindow.dispatchEvent(Object.assign(new Event("storage"), { key: REGISTRY_KEY }));
+    await vi.waitFor(() =>
+      expect(store.getHosts()).toMatchObject([{ password: "new-daemon-password" }]),
+    );
+    admitted.resolve();
+
+    await expect(submitted).resolves.toMatchObject({ status: "failed" });
+    expect(signingIn.isConnected).toBe(false);
+    expect(await readRegistry(storage)).toMatchObject(saved);
+    store.syncHosts([]);
   });
 
   /** A connect link that carries its password, opened from outside the app. */

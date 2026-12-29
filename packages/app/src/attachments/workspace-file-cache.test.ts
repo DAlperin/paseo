@@ -56,6 +56,30 @@ describe("workspace file cache", () => {
     await expect(restored.collectCachedAttachmentIds()).resolves.toEqual(new Set(["att_1"]));
   });
 
+  it("forgets the files of a removed host across restarts", async () => {
+    const storage = createMemoryStorage();
+    const first = createWorkspaceFileCache({ storage, persistDelayMs: 0 });
+    for (const serverId of ["srv-1", "srv-2"]) {
+      await first.set({
+        serverId,
+        cwd: "/repo",
+        path: "scene.png",
+        revision: "rev-1",
+        attachment: makeAttachment(serverId),
+        size: 64,
+        mimeType: "image/png",
+      });
+    }
+    await first.flush();
+
+    // The app may close before a delayed save.
+    const relaunched = createWorkspaceFileCache({ storage, persistDelayMs: 60_000 });
+    await relaunched.removeHost("srv-1");
+
+    const restored = createWorkspaceFileCache({ storage, persistDelayMs: 0 });
+    await expect(restored.collectCachedAttachmentIds()).resolves.toEqual(new Set(["srv-2"]));
+  });
+
   it("evicts least recently used entries past maxEntries", async () => {
     const storage = createMemoryStorage();
     const cache = createWorkspaceFileCache({

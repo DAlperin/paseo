@@ -210,6 +210,80 @@ describe("PluginExecutionApprovals", () => {
     expect(reloaded.getDecision("host-b", "alpha")).toBe("approved");
   });
 
+  it("keeps what another tab decided about other hosts when a host is cleared", async () => {
+    const storage = new MemoryStorage();
+    const otherTab = new PluginExecutionApprovals(storage);
+    await otherTab.load();
+    otherTab.setDecision("host-a", "alpha", "approved");
+    otherTab.setDecision("host-b", "alpha", "approved");
+    await otherTab.flushPersistence();
+    const thisTab = new PluginExecutionApprovals(storage);
+    await thisTab.load();
+    otherTab.setDecision("host-a", "alpha", "declined");
+    otherTab.setDecision("host-c", "alpha", "approved");
+    await otherTab.flushPersistence();
+
+    thisTab.clearHost("host-b");
+    // Only the other tab knew this one.
+    thisTab.clearHost("host-c");
+    await thisTab.flushPersistence();
+
+    const reloaded = new PluginExecutionApprovals(storage);
+    await reloaded.load();
+    expect(reloaded.getDecision("host-a", "alpha")).toBe("declined");
+    expect(reloaded.getDecidedPluginIds("host-b")).toEqual([]);
+    expect(reloaded.getDecidedPluginIds("host-c")).toEqual([]);
+  });
+
+  it("forgets a host cleared before the saved decisions load", async () => {
+    const storage = new MemoryStorage();
+    const key = "@paseo:plugin-execution-approvals";
+    const kept = JSON.stringify({ "host-a": { alpha: "approved" } });
+    const both = JSON.stringify({
+      "host-a": { alpha: "approved" },
+      "host-b": { alpha: "approved" },
+    });
+    storage.values.set(key, both);
+    const approvals = new PluginExecutionApprovals(storage);
+
+    approvals.clearHost("host-b");
+    await approvals.flushPersistence();
+
+    expect(storage.values.get(key)).toBe(kept);
+  });
+
+  it("keeps what another tab decided while a host cleared here was still loading", async () => {
+    const storage = new MemoryStorage();
+    const key = "@paseo:plugin-execution-approvals";
+    const decisions = { "host-a": { alpha: "approved" }, "host-b": { alpha: "approved" } };
+    storage.values.set(key, JSON.stringify(decisions));
+    const approvals = new PluginExecutionApprovals(storage);
+
+    const loading = approvals.load();
+    storage.values.set(key, JSON.stringify({ ...decisions, "host-a": { alpha: "declined" } }));
+    approvals.clearHost("host-b");
+    await loading;
+    await approvals.flushPersistence();
+
+    expect(approvals.getDecidedPluginIds("host-b")).toEqual([]);
+    expect(storage.values.get(key)).toBe(JSON.stringify({ "host-a": { alpha: "declined" } }));
+  });
+
+  it("saves a decision about a host added again while it was being cleared", async () => {
+    const storage = new MemoryStorage();
+    const approvals = new PluginExecutionApprovals(storage);
+    await approvals.load();
+
+    approvals.setDecision("host-a", "alpha", "approved");
+    approvals.clearHost("host-a");
+    approvals.setDecision("host-a", "alpha", "declined");
+    await approvals.flushPersistence();
+
+    const reloaded = new PluginExecutionApprovals(storage);
+    await reloaded.load();
+    expect(reloaded.getDecision("host-a", "alpha")).toBe("declined");
+  });
+
   it("fails closed and clears corrupt persisted data", async () => {
     const storage = new MemoryStorage();
     storage.values.set("@paseo:plugin-execution-approvals", "{not valid json");

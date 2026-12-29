@@ -734,6 +734,45 @@ it("names a server's held bodies newest first, within a bounded request", async 
   expect(await cache.knownHashes("server-3")).toEqual([]);
 });
 
+it("removes everything held for one server, by any window", async () => {
+  const storage = createStorage();
+  const cache = createProviderSnapshotCache(storage);
+  const generatedAt = "2026-09-06T12:00:00.000Z";
+  await writeSnapshot(cache, { cwd: "/repo", label: "removed", generatedAt });
+  await writeSnapshot(createProviderSnapshotCache(storage), {
+    cwd: "/worktree",
+    label: "removed-other-window",
+    generatedAt,
+  });
+  await cache.write({
+    serverId: "server-2",
+    cwd: "/repo",
+    hash: "kept",
+    generatedAt,
+    compactSnapshot: compactProviderSnapshot(snapshotEntries("kept")),
+  });
+
+  await cache.removeHost("server-1");
+
+  expect([...storage.values].filter(([, value]) => value.includes("removed"))).toEqual([]);
+  expect([...storage.values.keys()].filter((key) => key.includes("server-1"))).toEqual([]);
+  await expect(cache.read("server-1", "/repo")).resolves.toBeNull();
+  await expect(cache.read("server-2", "/repo")).resolves.not.toBeNull();
+});
+
+it("drops the bodies it holds for a server another window already removed", async () => {
+  const storage = createStorage();
+  const cache = createProviderSnapshotCache(storage);
+  const generatedAt = "2026-09-06T12:00:00.000Z";
+  await writeSnapshot(cache, { cwd: "/repo", label: "removed", generatedAt });
+  await expect(cache.readHash("server-1", "removed")).resolves.not.toBeNull();
+  await createProviderSnapshotCache(storage).removeHost("server-1");
+
+  await cache.removeHost("server-1");
+
+  await expect(cache.readHash("server-1", "removed")).resolves.toBeNull();
+});
+
 it("names held bodies on an engine without Array.prototype.toSorted", async () => {
   const cache = createProviderSnapshotCache(createStorage());
   await writeSnapshot(cache, {

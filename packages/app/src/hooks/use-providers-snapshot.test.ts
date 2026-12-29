@@ -114,6 +114,7 @@ function createCache(
     async read() {
       return initial;
     },
+    removeHost: async () => {},
     async write(input) {
       writes.push(input);
     },

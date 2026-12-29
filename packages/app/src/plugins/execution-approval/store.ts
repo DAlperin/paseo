@@ -334,9 +334,8 @@ export class PluginExecutionApprovals {
     }
     const hadDecisions = this.approvals.delete(serverId);
     const removedPending = this.pruneQueue((item) => item.serverId === serverId);
-    if (!hadDecisions && !removedPending) return;
-    this.schedulePersist();
-    this.publish();
+    this.removeStoredHost(serverId);
+    if (hadDecisions || removedPending) this.publish();
   }
 
   /** Waits for any queued storage writes to settle; useful in tests. */
@@ -363,8 +362,7 @@ export class PluginExecutionApprovals {
       }
     }
     this.bypass = this.preHydrationBypass ?? loadedBypass;
-    const hadPreHydrationDecisionEdits =
-      this.preHydrationOverrides.size > 0 || this.preHydrationClearedHosts.size > 0;
+    const hadPreHydrationDecisionEdits = this.preHydrationOverrides.size > 0;
     this.preHydrationOverrides.clear();
     this.preHydrationClearedHosts.clear();
     this.preHydrationBypass = null;
@@ -480,6 +478,21 @@ export class PluginExecutionApprovals {
       })
       .catch((error) => {
         console.warn("[Plugins] Failed to save client execution approvals", error);
+      });
+  }
+
+  /** Leaves the other hosts as they are stored, since another tab may have decided about them. */
+  private removeStoredHost(serverId: string): void {
+    this.persistChain = this.persistChain
+      .then(async () => {
+        const { [serverId]: removed, ...others } = await loadPluginExecutionApprovals(this.storage);
+        // Decisions made since the host was cleared are its new ones.
+        if (removed && !this.approvals.has(serverId))
+          await savePluginExecutionApprovals(this.storage, others);
+        return undefined;
+      })
+      .catch((error) => {
+        console.warn("[Plugins] Failed to remove a host's client execution approvals", error);
       });
   }
 

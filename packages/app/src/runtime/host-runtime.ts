@@ -39,9 +39,11 @@ import {
   createRemoteSshHostConnection,
   findReplacedRelayKey,
   forgetUnreadableHost,
+  normalizeStoredHostProfile,
   pinRelayProtectedSecurityInProfiles,
   readHostRegistry,
   upsertHostConnectionInProfiles,
+  withoutHostConnection,
   registryHasConnection,
   relayConnectionFromOffer,
   writeHostRegistry,
@@ -49,6 +51,10 @@ import {
   type HostProfile,
   type UnreadableHostEntries,
   isPlaceholderServerId,
+  isRelayIdentityReplaced,
+  keepRelaySecurityPins,
+  recoverUnreadableHost,
+  setAsideUnreadableHost,
 } from "@/types/host-connection";
 import {
   defaultHostAppearance,
@@ -149,9 +155,17 @@ import {
   type ViewedTimelineOwner,
   type ViewedTimelineOwnerPorts,
 } from "@/timeline/viewed-timeline-sync";
+import { defaultWorkspaceFileCache } from "@/attachments/workspace-file-cache";
+import { providerSnapshotCache } from "@/data/provider-snapshot-cache";
 import { projectIconCache } from "@/projects/icon-cache";
 import { createPerformanceTrace } from "@/performance/native-trace";
 import { revokePushNotifications } from "@/push-notifications";
+import { applyHostDirectories } from "./host-directory";
+import {
+  readRoutedRegistrations,
+  writeRoutedRegistrations,
+  type RoutedRegistrations,
+} from "./routed-registrations";
 import { createAppFrameCodecs } from "./frame-codecs";
 import { createAppWebSocketFactory } from "./websocket-factory";
 
@@ -1177,7 +1191,6 @@ export class HostRuntimeController {
 
   private async reconcileActiveClientAfterHostUpdate(input: {
     previousHost: HostProfile;
-    updateVersion: number;
     passwordChanged: boolean;
   }): Promise<void> {
     const activeConnectionId = this.snapshot.activeConnectionId;
@@ -1187,20 +1200,24 @@ export class HostRuntimeController {
       activeConnectionId && previousActiveConnection && !nextActiveConnection,
     );
     if (removedActiveConnection) {
-      const switchVersion = ++this.switchRequestVersion;
-      await this.disposePreviousActiveClient();
-      if (!this.isCurrentHostUpdate(input.updateVersion)) return;
-      if (this.isCurrentSwitchRequest(switchVersion)) {
-        this.applyConnectionEvent({ type: "active_connection_removed" });
-        this.updateSnapshot({
-          ...toSnapshotConnectionPatch(this.connectionMachineState, this.connectionEpoch),
-          client: null,
-        });
-      }
+      this.switchRequestVersion += 1;
+      const closed = this.disposePreviousActiveClient();
+      this.applyConnectionEvent({ type: "active_connection_removed" });
+      this.updateSnapshot({
+        ...toSnapshotConnectionPatch(this.connectionMachineState, this.connectionEpoch),
+        client: null,
+      });
+      await closed;
       return;
     }
     if (!activeConnectionId || !previousActiveConnection || !nextActiveConnection) return;
-    if (input.passwordChanged) this.activeClient?.setPassword(this.host.password);
+    // A client of the daemon that was replaced must not learn the password of the new one.
+    const daemonReplaced =
+      nextActiveConnection.type === "relay" &&
+      findReplacedRelayKey([previousActiveConnection], nextActiveConnection.daemonPublicKeyB64) !==
+        null;
+    if (input.passwordChanged && !daemonReplaced)
+      this.activeClient?.setPassword(this.host.password);
     // A connection the host has let in outlives a password change. One still trying starts over.
     const needsNewClient =
       connectionNeedsNewClient(previousActiveConnection, nextActiveConnection, this.activeClient) ||
@@ -1210,7 +1227,7 @@ export class HostRuntimeController {
     await this.switchToConnection({
       connectionId: activeConnectionId,
       keepActiveUntilConnected:
-        input.passwordChanged && this.snapshot.connectionStatus === "online",
+        input.passwordChanged && !daemonReplaced && this.snapshot.connectionStatus === "online",
     });
   }
 
@@ -1242,6 +1259,8 @@ export class HostRuntimeController {
       this.resetInactiveOnlineProbeBackoff();
     }
     const previousHost = this.host;
+    // The daemon signed in to may be the one that was replaced.
+    if (isRelayIdentityReplaced(previousHost, host)) this.passwordSignIn?.abort();
     this.host = host;
     this.trackConnectionFirstSeen();
     if (adopted) {
@@ -1249,7 +1268,6 @@ export class HostRuntimeController {
     } else {
       await this.reconcileActiveClientAfterHostUpdate({
         previousHost,
-        updateVersion,
         passwordChanged,
       });
     }
@@ -2430,7 +2448,14 @@ export class HostRuntimeStore {
   private controllers = new Map<string, HostRuntimeController>();
   private hostObservations = new Map<
     string,
-    { client: DaemonClient; observation: OwnedSubscription<HostDirectory>; unsubscribe: () => void }
+    {
+      client: DaemonClient;
+      observation: OwnedSubscription<HostDirectory>;
+      unsubscribe: () => void;
+      /** The latest one received, until it is applied. Later it may be older than what is saved. */
+      newDirectory: HostDirectory | null;
+      failed: boolean;
+    }
   >();
   private fleetDirectoryDemand = new Map<string, () => void>();
   private serverListeners = new Map<string, Set<() => void>>();
@@ -2457,13 +2482,18 @@ export class HostRuntimeStore {
   private registryLoad: Promise<void> | null = null;
   private readonly hostConfirmations = new HostConfirmations();
   private storage: HostRuntimeStorage;
+  /** The host registry as this tab last read or saved it. Anything else came from another tab. */
+  private savedRegistry: string | null = null;
+  /** Settles once no save of the host registry is in progress. */
+  private registrySave: Promise<unknown> = Promise.resolve();
+  private savedHostsReconciliation: Promise<void> = Promise.resolve();
   private replicaCache: ReplicaCache;
   /** Who is on each host, kept across connections and reloads. */
   readonly accounts: AccountsReplica;
   private readonly revokePushNotifications: typeof revokePushNotifications;
   private readonly onHostTrustReset: (serverId: string) => void;
   private readonly agentArchiveReconciler: AgentArchiveReconciler;
-  private readonly beforeUnloadCleanup: (() => void) | null;
+  private readonly windowCleanup: (() => void) | null;
 
   constructor(input?: {
     deps?: HostRuntimeControllerDeps;
@@ -2502,12 +2532,20 @@ export class HostRuntimeStore {
       const handleBeforeUnload = () => {
         this.agentArchiveReconciler.flush();
       };
-      window.addEventListener("beforeunload", handleBeforeUnload);
-      this.beforeUnloadCleanup = () => {
-        window.removeEventListener("beforeunload", handleBeforeUnload);
+      // Only tells of other tabs.
+      const handleStorage = (event: StorageEvent) => {
+        // Loading reads what was saved before it started.
+        if (event.key === REGISTRY_STORAGE_KEY && this.registryLoad) this.reconcileSavedHosts();
+      };
+      const page = window;
+      page.addEventListener("beforeunload", handleBeforeUnload);
+      page.addEventListener("storage", handleStorage);
+      this.windowCleanup = () => {
+        page.removeEventListener("beforeunload", handleBeforeUnload);
+        page.removeEventListener("storage", handleStorage);
       };
     } else {
-      this.beforeUnloadCleanup = null;
+      this.windowCleanup = null;
     }
   }
 
@@ -2588,7 +2626,8 @@ export class HostRuntimeStore {
   private async loadFromStorage(): Promise<void> {
     let shouldPersistHosts = false;
     try {
-      const registryRead = this.readStoredRegistry().then((stored) => {
+      const registryRead = this.readStoredRegistry().then(({ raw, entries: stored }) => {
+        this.savedRegistry = raw;
         let persist = false;
         let profiles: HostProfile[] = [];
         if (stored) {
@@ -2629,11 +2668,18 @@ export class HostRuntimeStore {
       this.hostRegistryStatus = "ready";
       this.emitHostList();
       if (shouldPersistHosts) {
-        void this.persistHosts().catch((error) =>
+        void this.persistLoadedHosts().catch((error) =>
           console.error("[HostRuntime] Failed to persist host registry", error),
         );
       }
     }
+  }
+
+  /** Saves what loading changed, unless another tab saved since: its hosts are taken over instead. */
+  private async persistLoadedHosts(): Promise<void> {
+    const raw = await this.storage.getItem(REGISTRY_STORAGE_KEY);
+    if (raw === this.savedRegistry) await this.persistHosts();
+    else this.reconcileSavedHosts();
   }
 
   private markHostRegistryLoaded(): void {
@@ -3314,11 +3360,13 @@ export class HostRuntimeStore {
     apply: (host: HostProfile) => HostProfile,
   ): Promise<void> {
     const updatedAt = new Date().toISOString();
-    const next = this.hosts.map((host) =>
-      host.serverId === serverId ? { ...apply(host), updatedAt } : host,
-    );
-    await this.persistHosts(next);
-    this.setHostsAndSync(next);
+    const withAppearance = (hosts: HostProfile[]) =>
+      hosts.map((host) => (host.serverId === serverId ? { ...apply(host), updatedAt } : host));
+    const edited = this.hosts;
+    await this.persistHosts(withAppearance(edited));
+    const changedWhileSaving = this.hosts !== edited;
+    this.setHostsAndSync(withAppearance(this.hosts));
+    if (changedWhileSaving) await this.persistHosts();
   }
 
   /** This device's public key on a host, if it has one. */
@@ -3329,13 +3377,27 @@ export class HostRuntimeStore {
   async removeHost(serverId: string): Promise<void> {
     await this.revokePushNotifications({ client: this.getClient(serverId), serverId });
     await this.controllers.get(serverId)?.stopAndRevokeCredential();
-    this.onHostTrustReset(serverId);
-    const remaining = this.hosts.filter((daemon) => daemon.serverId !== serverId);
-    this.unreadableHosts = forgetUnreadableHost(this.unreadableHosts, serverId);
+    await this.saveHostsWithout(
+      [serverId],
+      this.hosts.filter((daemon) => daemon.serverId !== serverId),
+    );
+  }
+
+  /** Saves `remaining` and forgets what this device kept for the removed hosts, asking them nothing. */
+  private async saveHostsWithout(
+    removedServerIds: readonly string[],
+    remaining: HostProfile[],
+  ): Promise<void> {
+    for (const serverId of removedServerIds) {
+      this.onHostTrustReset(serverId);
+      this.unreadableHosts = forgetUnreadableHost(this.unreadableHosts, serverId);
+    }
     this.setHostsAndSync(remaining);
     await this.persistHosts();
     // Last: if saving the registry fails, the host that comes back still has its key.
-    await this.deviceKeys.deleteKeypair(serverId);
+    // A host added again while the registry was saving is using its key.
+    const gone = removedServerIds.filter((serverId) => !this.controllers.has(serverId));
+    await Promise.all(gone.map((serverId) => this.deviceKeys.deleteKeypair(serverId)));
   }
 
   async removeConnection(serverId: string, connectionId: string): Promise<void> {
@@ -3346,23 +3408,9 @@ export class HostRuntimeStore {
     }
     const now = new Date().toISOString();
     const next = this.hosts
-      .map((daemon) => {
-        if (daemon.serverId !== serverId) return daemon;
-        const remaining = daemon.connections.filter((conn) => conn.id !== connectionId);
-        if (remaining.length === 0) {
-          return null;
-        }
-        const preferred =
-          daemon.preferredConnectionId === connectionId
-            ? (remaining[0]?.id ?? null)
-            : daemon.preferredConnectionId;
-        return {
-          ...daemon,
-          connections: remaining,
-          preferredConnectionId: preferred,
-          updatedAt: now,
-        } satisfies HostProfile;
-      })
+      .map((daemon) =>
+        daemon.serverId === serverId ? withoutHostConnection(daemon, connectionId, now) : daemon,
+      )
       .filter((entry): entry is HostProfile => entry !== null);
     this.setHostsAndSync(next);
     await this.persistHosts();
@@ -3378,8 +3426,14 @@ export class HostRuntimeStore {
     adopt?: DaemonClient;
   }): Promise<HostProfile> {
     const now = new Date().toISOString();
+    const registered = recoverUnreadableHost(
+      { hosts: this.hosts, unreadable: this.unreadableHosts },
+      input.serverId,
+      input.connection,
+    );
+    this.unreadableHosts = registered.unreadable;
     const { profiles: next, identityReplaced } = upsertHostConnectionInProfiles({
-      profiles: this.hosts,
+      profiles: registered.hosts,
       serverId: input.serverId,
       label: input.label,
       connection: input.connection,
@@ -3387,7 +3441,7 @@ export class HostRuntimeStore {
       password: input.password,
       now,
     });
-    if (identityReplaced) {
+    if (identityReplaced || registered.identityReplaced) {
       this.onHostTrustReset(input.serverId);
     }
     this.setHostsAndSync(next, {
@@ -3418,28 +3472,31 @@ export class HostRuntimeStore {
     this.emitHostList();
   }
 
-  private async persistHosts(hosts = this.hosts): Promise<void> {
-    await this.storage.setItem(
-      REGISTRY_STORAGE_KEY,
-      JSON.stringify(writeHostRegistry(hosts, this.unreadableHosts)),
-    );
+  private persistHosts(hosts = this.hosts): Promise<void> {
+    const raw = JSON.stringify(writeHostRegistry(hosts, this.unreadableHosts));
+    const save = this.storage.setItem(REGISTRY_STORAGE_KEY, raw).then(() => {
+      this.savedRegistry = raw;
+      return undefined;
+    });
+    this.registrySave = Promise.allSettled([this.registrySave, save]).then(() => undefined);
+    return save;
   }
 
   /**
    * Reads the stored registry without removing it. A value that isn't a JSON array is copied to
    * `<key>:unreadable` first, because the next save overwrites the key.
    */
-  private async readStoredRegistry(): Promise<unknown[] | null> {
+  private async readStoredRegistry(): Promise<{ raw: string | null; entries: unknown[] | null }> {
     const raw = await this.storage.getItem(REGISTRY_STORAGE_KEY);
-    if (raw === null) return null;
+    if (raw === null) return { raw, entries: null };
     try {
       const value: unknown = JSON.parse(raw);
-      if (Array.isArray(value)) return value;
+      if (Array.isArray(value)) return { raw, entries: value };
     } catch {
       // Not JSON: copied aside below.
     }
     await this.storage.setItem(`${REGISTRY_STORAGE_KEY}:unreadable`, raw);
-    return null;
+    return { raw, entries: null };
   }
 
   private emitHostList(): void {
@@ -3477,6 +3534,11 @@ export class HostRuntimeStore {
       this.timelineReplicaByServer.delete(serverId);
       this.agentArchiveReconciler.clearForServer(serverId);
       this.clearHostReplica(serverId);
+      void providerSnapshotCache.removeHost(serverId);
+      void defaultWorkspaceFileCache.removeHost(serverId);
+      void createHostPluginClientBundleStore(serverId)
+        .replace([])
+        .catch(() => undefined);
       void controller.stop();
       this.emit(serverId);
     }
@@ -3512,6 +3574,8 @@ export class HostRuntimeStore {
       this.connectionStatusStartedAtByServer.set(host.serverId, Date.now());
       controller.subscribe(() => {
         const snapshot = controller.getSnapshot();
+        // A removed host's controller still reports while it stops.
+        if (this.controllers.get(snapshot.serverId) !== controller) return;
         this.syncSessionReplica(snapshot.serverId, snapshot);
         this.syncDirectoryConnection(snapshot.serverId);
         this.syncHostDiscovery(snapshot.serverId);
@@ -3531,12 +3595,106 @@ export class HostRuntimeStore {
         });
       this.emit(host.serverId);
     }
+    for (const { serverId, connections } of hosts) {
+      const routed = connections.some((connection) => connection.type === "routed");
+      const release = this.fleetDirectoryDemand.get(serverId);
+      if (routed && !release) {
+        this.fleetDirectoryDemand.set(serverId, this.acquireDirectoryDemand(serverId));
+      } else if (!routed && release) {
+        release();
+        this.fleetDirectoryDemand.delete(serverId);
+      }
+    }
+  }
+
+  /** Runs after the reconciliations before it, so each starts from what the last one saved. */
+  private reconcileSavedHosts(): void {
+    this.savedHostsReconciliation = this.savedHostsReconciliation
+      .then(() => this.runSavedHostsReconciliation())
+      .catch((error) => console.error("[HostRuntime] Failed to reconcile the saved hosts", error));
+  }
+
+  /**
+   * Takes over the hosts another tab saved, then makes routes match the new directories of their
+   * origins. Each directory is applied once: applying it again after another tab saved could make
+   * two tabs undo each other's saves without end. The origin of a removed host already refuses
+   * routes to it, so the host's push token and credential are only forgotten here, not revoked
+   * there.
+   */
+  private async runSavedHostsReconciliation(): Promise<void> {
+    await this.registryLoad;
+    let saving: Promise<unknown>;
+    let stored: { raw: string | null; entries: unknown[] | null };
+    let registrations: RoutedRegistrations;
+    do {
+      saving = this.registrySave;
+      await saving;
+      stored = await this.readStoredRegistry();
+      registrations = await readRoutedRegistrations(this.storage);
+      // A save made here since may not be in what was read.
+    } while (saving !== this.registrySave);
+
+    if (stored.entries && stored.raw !== this.savedRegistry) {
+      this.takeOverSavedHosts(stored.entries);
+      this.savedRegistry = stored.raw;
+    }
+    const directories: HostDirectory[] = [];
+    for (const observed of this.hostObservations.values()) {
+      if (observed.newDirectory) directories.push(observed.newDirectory);
+      observed.newDirectory = null;
+    }
+    const registered = { hosts: this.hosts, unreadable: this.unreadableHosts };
+    const next = applyHostDirectories(registered, directories, registrations);
+    this.unreadableHosts = next.unreadable;
+    const saves: Promise<unknown>[] = [];
+    if (next.hosts !== registered.hosts)
+      saves.push(this.saveHostsWithout(next.removedServerIds, next.hosts));
+    for (const serverId of next.removedServerIds)
+      saves.push(this.revokePushNotifications({ client: null, serverId }));
+    if (!equal(next.registrations, registrations))
+      saves.push(writeRoutedRegistrations(this.storage, next.registrations));
+    await Promise.all(saves);
+  }
+
+  /** Makes the hosts here those another tab saved. A host that is the same keeps its profile. */
+  private takeOverSavedHosts(entries: unknown[]): void {
+    const saved = readHostRegistry(entries);
+    const current = new Map(this.hosts.map((host) => [host.serverId, host]));
+    const hosts: HostProfile[] = [];
+    for (const host of saved.hosts) {
+      const previous = current.get(host.serverId);
+      current.delete(host.serverId);
+      if (!previous) {
+        if (!isPlaceholderServerId(host.serverId)) hosts.push(host);
+        continue;
+      }
+      if (equal(normalizeStoredHostProfile(previous), host)) {
+        hosts.push(previous);
+        continue;
+      }
+      if (isRelayIdentityReplaced(previous, host)) {
+        this.onHostTrustReset(host.serverId);
+        const observed = this.hostObservations.get(host.serverId);
+        const connection = this.getSnapshot(host.serverId)?.activeConnection;
+        // Sent by the daemon that was replaced.
+        if (observed && connection?.type === "relay") observed.newDirectory = null;
+      }
+      hosts.push(keepRelaySecurityPins(host, previous));
+    }
+    for (const [serverId, host] of current) {
+      // Another build can still reach a host that is saved but unreadable here.
+      if (!setAsideUnreadableHost(saved.unreadable, host)) this.onHostTrustReset(serverId);
+    }
+    this.unreadableHosts = saved.unreadable;
+    this.setHostsAndSync(hosts);
   }
 
   private syncHostDiscovery(serverId: string): void {
     const client = this.getClient(serverId);
     const previous = this.hostObservations.get(serverId);
-    if (previous?.client === client) return;
+    // A failed observation has ended, so the host is asked again once it reconnects.
+    const ended = previous?.failed && !client?.isConnected;
+    if (previous?.client === client && !ended) return;
     previous?.unsubscribe();
     void previous?.observation.release();
     this.hostObservations.delete(serverId);
@@ -3552,38 +3710,30 @@ export class HostRuntimeStore {
       return;
     const observation = client.observeHosts();
     const apply = (directory: HostDirectory) => {
-      if (this.hostObservations.get(serverId)?.client !== client) return;
-      for (const target of directory.hosts) {
-        if (!target.serverId || target.serverId === serverId) continue;
-        const { profiles: next } = upsertHostConnectionInProfiles({
-          profiles: this.hosts,
-          serverId: target.serverId,
-          label: target.label ?? undefined,
-          connection: {
-            id: `via:${serverId}`,
-            type: "routed",
-            originServerId: serverId,
-          },
-        });
-        if (next !== this.hosts) {
-          this.setHostsAndSync(next);
-          void this.persistHosts();
-        }
-        if (!this.fleetDirectoryDemand.has(target.serverId))
-          this.fleetDirectoryDemand.set(
-            target.serverId,
-            this.acquireDirectoryDemand(target.serverId),
-          );
-      }
+      const current = this.hostObservations.get(serverId);
+      if (current?.client !== client) return;
+      // Another daemon can answer at a saved address, and its hosts are not this one's.
+      if (directory.self.serverId !== serverId) return;
+      current.newDirectory = directory;
+      this.reconcileSavedHosts();
     };
     const unsubscribe = observation.subscribe({
       snapshot: apply,
       update: (message) => {
         if (message.type === "hosts.changed") apply(message.payload.directory);
       },
+      error: () => {
+        const current = this.hostObservations.get(serverId);
+        if (current?.observation === observation) current.failed = true;
+      },
     });
-    this.hostObservations.set(serverId, { client, observation, unsubscribe });
-    void observation.ready.then(apply).catch(() => undefined);
+    this.hostObservations.set(serverId, {
+      client,
+      observation,
+      unsubscribe,
+      newDirectory: null,
+      failed: false,
+    });
   }
 
   private syncSessionReplica(serverId: string, snapshot: HostRuntimeSnapshot): void {
@@ -3838,7 +3988,7 @@ export class HostRuntimeStore {
   }
 
   dispose(): void {
-    this.beforeUnloadCleanup?.();
+    this.windowCleanup?.();
     this.agentArchiveReconciler.dispose();
   }
 

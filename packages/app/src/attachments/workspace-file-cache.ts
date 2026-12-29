@@ -31,6 +31,8 @@ export interface WorkspaceFileCache {
   get(target: WorkspaceFileCacheTarget): Promise<CachedWorkspaceFileEntry | null>;
   set(entry: CachedWorkspaceFileEntry): Promise<void>;
   delete(target: WorkspaceFileCacheTarget): Promise<void>;
+  /** Drops every file of a host. */
+  removeHost(serverId: string): Promise<void>;
   collectCachedAttachmentIds(): Promise<Set<string>>;
   flush(): Promise<void>;
   clear(): void;
@@ -218,6 +220,14 @@ export function createWorkspaceFileCache(options?: {
       if (entries.delete(keyOf(target))) {
         schedulePersist();
       }
+    },
+
+    async removeHost(serverId) {
+      await hydrate();
+      const removed = [...entries.values()].filter((entry) => entry.serverId === serverId);
+      for (const entry of removed) entries.delete(keyOf(entry));
+      // Nothing removes these again once the host is gone, so they cannot wait for a delayed save.
+      if (removed.length > 0) await flush();
     },
 
     async collectCachedAttachmentIds() {

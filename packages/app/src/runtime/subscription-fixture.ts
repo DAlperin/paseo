@@ -15,20 +15,35 @@ export function subscriptionFixture<T>(
   const closed = new Promise<void>((resolve) => {
     settleClosed = resolve;
   });
+  const release = async () => {
+    released = true;
+    observers.clear();
+    stop();
+    settleClosed();
+  };
   const stop = listen((message) => {
     if (!current) updates.push(message);
     else for (const observer of observers) observer.update(message);
   });
-  const ready = snapshot.then((value) => {
-    current = { ...value, subscriptionId };
-    if (!released) {
-      for (const observer of observers) {
-        observer.snapshot(current);
-        for (const message of updates) observer.update(message);
+  const ready = snapshot.then(
+    (value) => {
+      current = { ...value, subscriptionId };
+      if (!released) {
+        for (const observer of observers) {
+          observer.snapshot(current);
+          for (const message of updates) observer.update(message);
+        }
       }
-    }
-    return current;
-  });
+      return current;
+    },
+    (error) => {
+      // As the real client: a failed request ends the subscription.
+      for (const observer of observers) observer.error?.(error);
+      void release();
+      throw error;
+    },
+  );
+  void ready.catch(() => {});
   return {
     subscriptionId,
     ready,
@@ -39,11 +54,6 @@ export function subscriptionFixture<T>(
       if (current) observer.snapshot(current);
       return () => observers.delete(observer);
     },
-    async release() {
-      released = true;
-      observers.clear();
-      stop();
-      settleClosed();
-    },
+    release,
   };
 }
